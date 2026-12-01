@@ -8,6 +8,9 @@ from django.views.decorators.http import require_http_methods
 
 from notificacoes.services import criar_notificacoes_da_atividade
 from usuarios.models import Usuario
+from notificacoes.push_services import (
+    agendar_push_das_notificacoes,
+)
 
 from .forms import AtividadeForm
 from .models import Atividade
@@ -65,7 +68,13 @@ def criar_atividade(request):
     if request.method == "POST" and form.is_valid():
         with transaction.atomic():
             atividade = form.save()
-            criar_notificacoes_da_atividade(atividade)
+
+            notificacoes = criar_notificacoes_da_atividade(
+                atividade
+            )
+
+            agendar_push_das_notificacoes(notificacoes)
+
         messages.success(
             request,
             "Atividade publicada. Os alunos matriculados receberam uma notificação.",

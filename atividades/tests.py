@@ -5,6 +5,7 @@ from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
 from django.urls import reverse
 from django.utils import timezone
+from django.db import transaction
 
 from gamificacao.models import EventoXP, Progresso
 from notificacoes.models import Notificacao
@@ -366,3 +367,122 @@ class CriarAtividadeViewTests(TestCase):
                         self.assertContains(response, f'href="{self.url}')
                     else:
                         self.assertNotContains(response, f'href="{self.url}')
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_publicacao_agenda_envio_push(self, mock_envio):
+        self.client.force_login(self.professor)
+
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            response = self.client.post(self.url, data=self.dados)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(Atividade.objects.count(), 1)
+        self.assertEqual(Notificacao.objects.count(), 2)
+        self.assertEqual(len(callbacks), 2)
+
+        mock_envio.assert_not_called()
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_push_enviado_apenas_para_alunos_matriculados(
+        self, mock_envio
+    ):
+        self.client.force_login(self.professor)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url, data=self.dados)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(mock_envio.call_count, 2)
+
+        destinatarios = [
+            chamada.args[0].pk
+            for chamada in mock_envio.call_args_list
+        ]
+
+        self.assertCountEqual(
+            destinatarios,
+            [self.aluno.pk, self.aluno2.pk],
+        )
+
+        self.assertNotIn(self.externo.pk, destinatarios)
+        self.assertFalse(EventoXP.objects.exists())
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_rollback_descarta_envio_push(self, mock_envio):
+        self.client.force_login(self.professor)
+
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            with self.assertRaises(RuntimeError):
+                with transaction.atomic():
+                    response = self.client.post(
+                        self.url,
+                        data=self.dados,
+                    )
+
+                    self.assertEqual(response.status_code, 302)
+                    self.assertEqual(Notificacao.objects.count(), 2)
+
+                    raise RuntimeError("Rollback simulado")
+
+        self.assertFalse(Atividade.objects.exists())
+        self.assertFalse(Notificacao.objects.exists())
+        self.assertEqual(len(callbacks), 0)
+
+        mock_envio.assert_not_called()
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_turma_sem_alunos_nao_agenda_push(self, mock_envio):
+        self.disciplina.alunos.clear()
+        self.client.force_login(self.professor)
+
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            response = self.client.post(self.url, data=self.dados)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(Atividade.objects.count(), 1)
+        self.assertFalse(Notificacao.objects.exists())
+        self.assertEqual(len(callbacks), 0)
+
+        mock_envio.assert_not_called()
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_formulario_invalido_nao_agenda_push(self, mock_envio):
+        self.client.force_login(self.professor)
+
+        dados = {
+            **self.dados,
+            "titulo": "",
+        }
+
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            response = self.client.post(self.url, data=dados)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("titulo", response.context["form"].errors)
+        self.assertFalse(Atividade.objects.exists())
+        self.assertFalse(Notificacao.objects.exists())
+        self.assertEqual(len(callbacks), 0)
+
+        mock_envio.assert_not_called()
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_professor_sem_autorizacao_nao_agenda_push(
+        self, mock_envio
+    ):
+        self.client.force_login(self.professor)
+
+        dados = {
+            **self.dados,
+            "disciplina": self.disciplina2.pk,
+        }
+
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            response = self.client.post(self.url, data=dados)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("disciplina", response.context["form"].errors)
+        self.assertFalse(Atividade.objects.exists())
+        self.assertFalse(Notificacao.objects.exists())
+        self.assertEqual(len(callbacks), 0)
+
+        mock_envio.assert_not_called()
