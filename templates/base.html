@@ -62,6 +62,15 @@
         <a class="topbar-title" href="{% url 'usuarios:painel' %}">Classroom Boost</a>
       </div>
       <div class="topbar-actions">
+        <div class="push-controls">
+          <button type="button" id="ativar-push">
+            Ativar notificações
+          </button>
+          <button type="button" id="desativar-push">
+            Desativar notificações
+          </button>
+          <small id="status-push" role="status"></small>
+        </div>
         <span class="topbar-avatar" title="{{ user.get_full_name|default:user.username }}">{{ user.first_name|default:user.username|first|upper }}</span>
       </div>
     </header>
@@ -99,5 +108,8 @@
 </div>
 {% endif %}
 {% block scripts %}{% endblock %}
+{% if user.is_authenticated %}
+  <script src="{% static 'js/push-notifications.js' %}" defer></script>
+{% endif %}
 </body>
 </html>

@@ -5,10 +5,12 @@ from django.db import transaction
 from django.db.models import Count
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods
+from django.contrib.auth.views import LogoutView
+from django.utils import timezone
 
 from atividades.models import Atividade, Disciplina
 from gamificacao.models import Progresso
-from notificacoes.models import Notificacao
+from notificacoes.models import Notificacao, PushSubscription
 from notificacoes.services import criar_notificacoes_da_atividade
 
 from .forms import CadastroAlunoForm, DisciplinaForm
@@ -182,3 +184,24 @@ def cadastro_aluno(request):
         form = CadastroAlunoForm()
 
     return render(request, "usuarios/cadastro.html", {"form": form})
+
+
+class LogoutComPushView(LogoutView):
+
+    def post(self, request, *args, **kwargs):
+        if request.user.is_authenticated:
+            inscricao_id = request.session.get(
+                "push_subscription_id"
+            )
+
+            if inscricao_id is not None:
+                PushSubscription.objects.filter(
+                    pk=inscricao_id,
+                    usuario=request.user,
+                    ativa=True,
+                ).update(
+                    ativa=False,
+                    atualizada_em=timezone.now(),
+                )
+
+        return super().post(request, *args, **kwargs)

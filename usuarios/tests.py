@@ -8,7 +8,7 @@ from django.utils import timezone
 
 from atividades.models import Atividade, Disciplina
 from gamificacao.models import Progresso
-from notificacoes.models import Notificacao
+from notificacoes.models import Notificacao, PushSubscription
 from notificacoes.services import criar_notificacoes_da_atividade
 
 
@@ -770,3 +770,244 @@ class GerenciarDisciplinaViewTests(TestCase):
 
         self.assertEqual(Notificacao.objects.count(), 1)
         self.assertEqual(Notificacao.objects.get().destinatario, self.aluno)
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_nova_matricula_nao_dispara_push_de_atividade_antiga(
+        self, mock_envio
+    ):
+        self.client.force_login(self.professor)
+
+        dados = {
+            "nome": self.disciplina.nome,
+            "alunos": [
+                self.aluno.pk,
+                self.aluno2.pk,
+            ],
+        }
+
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            response = self.client.post(
+                self.url_editar,
+                data=dados,
+            )
+
+        self.assertEqual(response.status_code, 302)
+
+        self.assertTrue(
+            self.disciplina.alunos.filter(
+                pk=self.aluno2.pk,
+            ).exists()
+        )
+
+        self.assertTrue(
+            Notificacao.objects.filter(
+                destinatario=self.aluno2,
+                atividade=self.atividade,
+            ).exists()
+        )
+
+        self.assertEqual(len(callbacks), 0)
+
+        mock_envio.assert_not_called()
+
+
+class LogoutPushTests(TestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        Usuario = get_user_model()
+
+        cls.aluno = Usuario.objects.create_user(
+            username="aluno_logout",
+            tipo=Usuario.Tipo.ALUNO,
+        )
+
+        cls.outro_aluno = Usuario.objects.create_user(
+            username="outro_aluno_logout",
+            tipo=Usuario.Tipo.ALUNO,
+        )
+
+    def setUp(self):
+        self.client.force_login(self.aluno)
+        self.url = reverse("usuarios:logout")
+
+    def criar_inscricao(
+        self,
+        endpoint="https://fcm.googleapis.com/teste",
+        usuario=None,
+        ativa=True,
+    ):
+        return PushSubscription.objects.create(
+            usuario=usuario or self.aluno,
+            endpoint=endpoint,
+            p256dh="chave_publica_teste",
+            auth="segredo_teste",
+            ativa=ativa,
+        )
+
+    def vincular_sessao(self, inscricao_id, client=None):
+        client = client if client is not None else self.client
+
+        sessao = client.session
+        sessao["push_subscription_id"] = inscricao_id
+        sessao.save()
+
+    def verificar_logout(self, response):
+        self.assertRedirects(
+            response,
+            reverse("usuarios:inicio"),
+        )
+
+        self.assertNotIn(
+            SESSION_KEY,
+            self.client.session,
+        )
+
+        self.assertNotIn(
+            "push_subscription_id",
+            self.client.session,
+        )
+
+    def test_logout_desativa_inscricao_atual(self):
+        inscricao = self.criar_inscricao()
+
+        self.vincular_sessao(inscricao.pk)
+
+        response = self.client.post(self.url)
+
+        inscricao.refresh_from_db()
+
+        self.assertFalse(inscricao.ativa)
+        self.verificar_logout(response)
+
+    def test_logout_preserva_outros_dispositivos(self):
+        inscricao_atual = self.criar_inscricao()
+
+        outra_inscricao = self.criar_inscricao(
+            endpoint="https://fcm.googleapis.com/dispositivo2",
+        )
+
+        inscricao_outro_usuario = self.criar_inscricao(
+            endpoint="https://fcm.googleapis.com/dispositivo3",
+            usuario=self.outro_aluno,
+        )
+
+        self.vincular_sessao(inscricao_atual.pk)
+
+        response = self.client.post(self.url)
+
+        inscricao_atual.refresh_from_db()
+        outra_inscricao.refresh_from_db()
+        inscricao_outro_usuario.refresh_from_db()
+
+        self.assertFalse(inscricao_atual.ativa)
+        self.assertTrue(outra_inscricao.ativa)
+        self.assertTrue(inscricao_outro_usuario.ativa)
+
+        self.verificar_logout(response)
+
+    def test_logout_sem_inscricao_na_sessao(self):
+        inscricao = self.criar_inscricao()
+
+        response = self.client.post(self.url)
+
+        inscricao.refresh_from_db()
+
+        self.assertTrue(inscricao.ativa)
+        self.verificar_logout(response)
+
+    def test_logout_nao_desativa_inscricao_alheia(self):
+        inscricao = self.criar_inscricao(
+            usuario=self.outro_aluno,
+        )
+
+        self.vincular_sessao(inscricao.pk)
+
+        response = self.client.post(self.url)
+
+        inscricao.refresh_from_db()
+
+        self.assertTrue(inscricao.ativa)
+        self.verificar_logout(response)
+
+    def test_logout_com_inscricao_inexistente(self):
+        inscricao = self.criar_inscricao()
+        inscricao_id = inscricao.pk
+
+        inscricao.delete()
+
+        self.vincular_sessao(inscricao_id)
+
+        response = self.client.post(self.url)
+
+        self.verificar_logout(response)
+
+    def test_logout_com_inscricao_ja_inativa(self):
+        inscricao = self.criar_inscricao(ativa=False)
+
+        data_anterior = inscricao.atualizada_em
+
+        self.vincular_sessao(inscricao.pk)
+
+        response = self.client.post(self.url)
+
+        inscricao.refresh_from_db()
+
+        self.assertFalse(inscricao.ativa)
+
+        self.assertEqual(
+            inscricao.atualizada_em,
+            data_anterior,
+        )
+
+        self.verificar_logout(response)
+
+    def test_logout_get_nao_desativa_inscricao(self):
+        inscricao = self.criar_inscricao()
+
+        self.vincular_sessao(inscricao.pk)
+
+        response = self.client.get(self.url)
+
+        inscricao.refresh_from_db()
+
+        self.assertEqual(response.status_code, 405)
+        self.assertTrue(inscricao.ativa)
+
+        self.assertEqual(
+            self.client.session[SESSION_KEY],
+            str(self.aluno.pk),
+        )
+
+        self.assertEqual(
+            self.client.session["push_subscription_id"],
+            inscricao.pk,
+        )
+
+    def test_logout_sem_csrf_nao_desativa_inscricao(self):
+        inscricao = self.criar_inscricao()
+
+        cliente = Client(enforce_csrf_checks=True)
+        cliente.force_login(self.aluno)
+
+        self.vincular_sessao(
+            inscricao.pk,
+            client=cliente,
+        )
+
+        response = cliente.post(self.url)
+
+        inscricao.refresh_from_db()
+
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(inscricao.ativa)
+
+        self.assertEqual(
+            cliente.session[SESSION_KEY],
+            str(self.aluno.pk),
+        )
+
+        self.assertEqual(
+            cliente.session["push_subscription_id"],
+            inscricao.pk,
+        )

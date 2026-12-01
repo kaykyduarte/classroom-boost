@@ -1,17 +1,37 @@
 from datetime import timedelta
+import base64
+import json
+from unittest.mock import Mock, patch
+
+import requests
+from pywebpush import WebPushException
 
 from django.contrib.auth import get_user_model
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 from django.conf import settings
 from django.shortcuts import resolve_url
+from django.db import IntegrityError, transaction
+
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+)
 
 from atividades.models import Atividade, Disciplina
-from notificacoes.models import Notificacao
+from notificacoes.models import Notificacao, PushSubscription
+from notificacoes.push_services import (
+    enviar_push,
+    enviar_push_para_usuario,
+    SessaoPushSegura,
+)
 from gamificacao.models import EventoXP, Progresso
+from usuarios.models import Usuario
 
-from .services import marcar_como_visualizado
+from .services import marcar_como_visualizado, criar_notificacoes_da_atividade
+from .push_services import agendar_push_das_notificacoes
 
 
 class NotificacaoTests(TestCase):
@@ -143,7 +163,7 @@ class NotificacaoTests(TestCase):
         self.notificacao.refresh_from_db()
 
         self.assertFalse(self.notificacao.visualizada)
-        self.assertIsNone(self.notificacao.visualizada_em)   
+        self.assertIsNone(self.notificacao.visualizada_em)
 
 
     def test_usuario_nao_autenticado(self):
@@ -466,3 +486,999 @@ class ListaNotificacoesViewTests(TestCase):
 
         self.assertContains(response, f'href="{self.url}"')
         self.assertContains(response, f'href="{self.url}#notificacao-{self.notificacao.pk}"')
+
+
+class PushSubscriptionModelTests(TestCase):
+
+    def setUp(self):
+        self.aluno = Usuario.objects.create_user(
+            username="aluno_push",
+            password="senha_teste",
+            tipo=Usuario.Tipo.ALUNO,
+        )
+
+    def criar_inscricao(self, endpoint="https://push.example.com/1"):
+        return PushSubscription.objects.create(
+            usuario=self.aluno,
+            endpoint=endpoint,
+            p256dh="chave_publica_teste",
+            auth="segredo_teste",
+        )
+
+    def test_criar_inscricao(self):
+        inscricao = self.criar_inscricao()
+
+        self.assertIsNotNone(inscricao.pk)
+        self.assertEqual(inscricao.usuario, self.aluno)
+        self.assertEqual(
+            inscricao.endpoint,
+            "https://push.example.com/1",
+        )
+        self.assertEqual(inscricao.p256dh, "chave_publica_teste")
+        self.assertEqual(inscricao.auth, "segredo_teste")
+
+        self.assertTrue(
+            PushSubscription.objects.filter(pk=inscricao.pk).exists()
+        )
+
+    def test_multiplas_inscricoes_por_usuario(self):
+        self.criar_inscricao("https://push.example.com/1")
+        self.criar_inscricao("https://push.example.com/2")
+        self.criar_inscricao("https://push.example.com/3")
+
+        self.assertEqual(
+            self.aluno.push_subscriptions.count(),
+            3,
+        )
+
+    def test_endpoint_duplicado(self):
+        self.criar_inscricao()
+
+        outro_aluno = Usuario.objects.create_user(
+            username="outro_aluno_push",
+            tipo=Usuario.Tipo.ALUNO,
+        )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                PushSubscription.objects.create(
+                    usuario=outro_aluno,
+                    endpoint="https://push.example.com/1",
+                    p256dh="outra_chave",
+                    auth="outro_segredo",
+                )
+
+        self.assertEqual(PushSubscription.objects.count(), 1)
+
+    def test_inscricao_ativa_por_padrao(self):
+        inscricao = self.criar_inscricao()
+
+        self.assertTrue(inscricao.ativa)
+
+    def test_atualizada_em(self):
+        inscricao = self.criar_inscricao()
+
+        data_criacao = inscricao.criada_em
+        data_anterior = timezone.now() - timedelta(days=1)
+
+        PushSubscription.objects.filter(pk=inscricao.pk).update(
+            atualizada_em=data_anterior,
+        )
+
+        inscricao.refresh_from_db()
+
+        inscricao.ativa = False
+        inscricao.save()
+        inscricao.refresh_from_db()
+
+        self.assertGreater(
+            inscricao.atualizada_em,
+            data_anterior,
+        )
+        self.assertEqual(inscricao.criada_em, data_criacao)
+        self.assertFalse(inscricao.ativa)
+
+    def test_exclusao_em_cascata(self):
+        self.criar_inscricao("https://push.example.com/1")
+        self.criar_inscricao("https://push.example.com/2")
+
+        usuario_id = self.aluno.pk
+        self.aluno.delete()
+
+        self.assertFalse(
+            PushSubscription.objects.filter(
+                usuario_id=usuario_id,
+            ).exists()
+        )
+
+    def test_str(self):
+        inscricao = self.criar_inscricao()
+
+        self.assertEqual(
+            str(inscricao),
+            f"Inscrição push do usuário {self.aluno.pk} — ativa",
+        )
+
+        inscricao.ativa = False
+        inscricao.save()
+
+        self.assertEqual(
+            str(inscricao),
+            f"Inscrição push do usuário {self.aluno.pk} — inativa",
+        )
+
+
+
+class PushTestBase(TestCase):
+
+    def setUp(self):
+        self.aluno = Usuario.objects.create_user(
+            username="aluno_webpush",
+            password="senha_teste",
+            tipo=Usuario.Tipo.ALUNO,
+        )
+
+        self.outro_aluno = Usuario.objects.create_user(
+            username="outro_aluno_webpush",
+            password="senha_teste",
+            tipo=Usuario.Tipo.ALUNO,
+        )
+
+        self.client.force_login(self.aluno)
+
+        chave_publica = (
+            ec.generate_private_key(ec.SECP256R1())
+            .public_key()
+            .public_bytes(
+                Encoding.X962,
+                PublicFormat.UncompressedPoint,
+            )
+        )
+
+        self.dados = {
+            "endpoint": "https://fcm.googleapis.com/fcm/send/teste",
+            "keys": {
+                "p256dh": self.codificar(chave_publica),
+                "auth": self.codificar(b"a" * 16),
+            },
+        }
+
+        self.url_inscrever = reverse(
+            "notificacoes:inscrever_push"
+        )
+
+        self.url_cancelar = reverse(
+            "notificacoes:cancelar_push"
+        )
+
+    @staticmethod
+    def codificar(dados):
+        return (
+            base64.urlsafe_b64encode(dados)
+            .decode("ascii")
+            .rstrip("=")
+        )
+
+    def post_json(self, url, dados, client=None):
+        client = client if client is not None else self.client
+
+        return client.post(
+            url,
+            data=json.dumps(dados),
+            content_type="application/json",
+        )
+
+    def criar_inscricao(self, usuario=None, ativa=True):
+        return PushSubscription.objects.create(
+            usuario=usuario or self.aluno,
+            endpoint=self.dados["endpoint"],
+            p256dh=self.dados["keys"]["p256dh"],
+            auth=self.dados["keys"]["auth"],
+            ativa=ativa,
+        )
+
+
+
+class ServiceWorkerTests(TestCase):
+
+    def setUp(self):
+        self.url = reverse("service_worker")
+
+    def test_service_worker_retorna_200(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_service_worker_conteudo_javascript(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            response["Content-Type"],
+            "application/javascript",
+        )
+
+        conteudo = b"".join(response.streaming_content)
+
+        self.assertIn(b"push", conteudo)
+        self.assertIn(b"notificationclick", conteudo)
+
+    def test_service_worker_sem_autenticacao(self):
+        self.client.logout()
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_service_worker_bloqueia_post(self):
+        response = self.client.post(self.url)
+
+        self.assertEqual(response.status_code, 405)
+
+
+
+class VapidPublicKeyTests(PushTestBase):
+
+    @override_settings(
+        VAPID_PUBLIC_KEY="chave_publica_teste",
+        VAPID_PRIVATE_KEY="chave_privada_teste",
+    )
+    def test_retorna_somente_chave_publica(self):
+        response = self.client.get(
+            reverse("notificacoes:chave_publica_vapid")
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.assertEqual(
+            response.json(),
+            {"public_key": "chave_publica_teste"},
+        )
+
+    def test_exige_autenticacao(self):
+        self.client.logout()
+
+        response = self.client.get(
+            reverse("notificacoes:chave_publica_vapid")
+        )
+
+        self.assertEqual(response.status_code, 302)
+
+    @override_settings(VAPID_PUBLIC_KEY="")
+    def test_chave_nao_configurada(self):
+        response = self.client.get(
+            reverse("notificacoes:chave_publica_vapid")
+        )
+
+        self.assertEqual(response.status_code, 503)
+
+
+
+class PushSubscriptionViewTests(PushTestBase):
+
+    def test_cria_inscricao_valida(self):
+        response = self.post_json(
+            self.url_inscrever,
+            self.dados,
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+        inscricao = PushSubscription.objects.get()
+
+        self.assertEqual(inscricao.usuario, self.aluno)
+        self.assertEqual(
+            inscricao.endpoint,
+            self.dados["endpoint"],
+        )
+        self.assertEqual(
+            inscricao.p256dh,
+            self.dados["keys"]["p256dh"],
+        )
+        self.assertEqual(
+            inscricao.auth,
+            self.dados["keys"]["auth"],
+        )
+        self.assertTrue(inscricao.ativa)
+
+    def test_nao_duplica_inscricao(self):
+        self.criar_inscricao()
+
+        response = self.post_json(
+            self.url_inscrever,
+            self.dados,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            PushSubscription.objects.count(),
+            1,
+        )
+
+    def test_reativa_inscricao_inativa(self):
+        inscricao = self.criar_inscricao(ativa=False)
+
+        response = self.post_json(
+            self.url_inscrever,
+            self.dados,
+        )
+
+        inscricao.refresh_from_db()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(inscricao.ativa)
+        self.assertEqual(
+            PushSubscription.objects.count(),
+            1,
+        )
+
+    def test_impede_apropriacao_de_inscricao(self):
+        inscricao = self.criar_inscricao(
+            usuario=self.outro_aluno,
+            ativa=False,
+        )
+
+        response = self.post_json(
+            self.url_inscrever,
+            self.dados,
+        )
+
+        inscricao.refresh_from_db()
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            inscricao.usuario,
+            self.outro_aluno,
+        )
+        self.assertFalse(inscricao.ativa)
+        self.assertEqual(
+            PushSubscription.objects.count(),
+            1,
+        )
+
+    def test_rejeita_json_invalido(self):
+        response = self.client.post(
+            self.url_inscrever,
+            data="{json_invalido",
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            PushSubscription.objects.count(),
+            0,
+        )
+
+    def test_rejeita_endpoint_malicioso(self):
+        endpoints = [
+            "http://localhost:8000/admin/",
+            "https://127.0.0.1/admin/",
+            "https://192.168.0.1/",
+            "https://169.254.169.254/",
+            "https://site-malicioso.com/",
+            "https://fcm.googleapis.com.site-malicioso.com/",
+            "https://fcm.googleapis.com@site-malicioso.com/",
+            "https://fcm.googleapis.com:8080/teste",
+            "http://fcm.googleapis.com/teste",
+            "https://fcm.googleapis.com/",
+            "",
+            None,
+        ]
+
+        for endpoint in endpoints:
+            with self.subTest(endpoint=endpoint):
+                dados = {
+                    **self.dados,
+                    "endpoint": endpoint,
+                }
+
+                response = self.post_json(
+                    self.url_inscrever,
+                    dados,
+                )
+
+                self.assertEqual(
+                    response.status_code,
+                    400,
+                )
+
+        self.assertEqual(
+            PushSubscription.objects.count(),
+            0,
+        )
+
+    def test_rejeita_chaves_invalidas(self):
+        casos = [
+            {},
+            {"p256dh": "", "auth": ""},
+            {"p256dh": "invalida", "auth": "invalida"},
+            {
+                "p256dh": self.dados["keys"]["p256dh"],
+                "auth": "invalida",
+            },
+            {
+                "p256dh": "invalida",
+                "auth": self.dados["keys"]["auth"],
+            },
+            {
+                "p256dh": self.codificar(b"\x03" + b"a" * 64),
+                "auth": self.dados["keys"]["auth"],
+            },
+            None,
+        ]
+
+        for chaves in casos:
+            with self.subTest(chaves=chaves):
+                dados = {
+                    **self.dados,
+                    "keys": chaves,
+                }
+
+                response = self.post_json(
+                    self.url_inscrever,
+                    dados,
+                )
+
+                self.assertEqual(
+                    response.status_code,
+                    400,
+                )
+
+        self.assertEqual(
+            PushSubscription.objects.count(),
+            0,
+        )
+
+    def test_exige_autenticacao(self):
+        self.client.logout()
+
+        response = self.post_json(
+            self.url_inscrever,
+            self.dados,
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            PushSubscription.objects.count(),
+            0,
+        )
+
+    def test_exige_csrf(self):
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.aluno)
+
+        response = self.post_json(
+            self.url_inscrever,
+            self.dados,
+            client=client,
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(
+            PushSubscription.objects.count(),
+            0,
+        )
+
+    def test_bloqueia_get(self):
+        response = self.client.get(self.url_inscrever)
+
+        self.assertEqual(response.status_code, 405)
+
+
+
+class PushCancellationViewTests(PushTestBase):
+
+    def test_desativa_inscricao_propria(self):
+        inscricao = self.criar_inscricao()
+
+        response = self.post_json(
+            self.url_cancelar,
+            {"endpoint": inscricao.endpoint},
+        )
+
+        inscricao.refresh_from_db()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(inscricao.ativa)
+
+    def test_impede_cancelamento_de_inscricao_alheia(self):
+        inscricao = self.criar_inscricao(
+            usuario=self.outro_aluno,
+        )
+
+        response = self.post_json(
+            self.url_cancelar,
+            {"endpoint": inscricao.endpoint},
+        )
+
+        inscricao.refresh_from_db()
+
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(inscricao.ativa)
+
+    def test_cancelamento_idempotente(self):
+        inscricao = self.criar_inscricao()
+
+        dados = {"endpoint": inscricao.endpoint}
+
+        primeira = self.post_json(
+            self.url_cancelar,
+            dados,
+        )
+
+        inscricao.refresh_from_db()
+        data_atualizacao = inscricao.atualizada_em
+
+        segunda = self.post_json(
+            self.url_cancelar,
+            dados,
+        )
+
+        inscricao.refresh_from_db()
+
+        self.assertEqual(primeira.status_code, 200)
+        self.assertEqual(segunda.status_code, 200)
+        self.assertFalse(inscricao.ativa)
+
+        self.assertEqual(
+            inscricao.atualizada_em,
+            data_atualizacao,
+        )
+
+    def test_rejeita_endpoint_invalido(self):
+        response = self.post_json(
+            self.url_cancelar,
+            {"endpoint": "http://localhost:8000/"},
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_exige_autenticacao(self):
+        inscricao = self.criar_inscricao()
+
+        self.client.logout()
+
+        response = self.post_json(
+            self.url_cancelar,
+            {"endpoint": inscricao.endpoint},
+        )
+
+        inscricao.refresh_from_db()
+
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(inscricao.ativa)
+
+    def test_exige_csrf(self):
+        inscricao = self.criar_inscricao()
+
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.aluno)
+
+        response = self.post_json(
+            self.url_cancelar,
+            {"endpoint": inscricao.endpoint},
+            client=client,
+        )
+
+        inscricao.refresh_from_db()
+
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(inscricao.ativa)
+
+    def test_bloqueia_get(self):
+        response = self.client.get(self.url_cancelar)
+
+        self.assertEqual(response.status_code, 405)
+
+
+@override_settings(
+    VAPID_PUBLIC_KEY="chave_publica_teste",
+    VAPID_PRIVATE_KEY="private_key_teste.pem",
+    VAPID_ADMIN_EMAIL="mailto:teste@example.com",
+)
+class PushServiceTests(PushTestBase):
+
+    @patch("notificacoes.push_services.webpush")
+    def test_envio_com_sucesso(self, mock_webpush):
+        inscricao = self.criar_inscricao()
+
+        mock_webpush.return_value.status_code = 201
+
+        resultado = enviar_push(inscricao)
+
+        self.assertTrue(resultado)
+        mock_webpush.assert_called_once()
+
+        inscricao.refresh_from_db()
+        self.assertTrue(inscricao.ativa)
+
+    @patch("notificacoes.push_services.webpush")
+    def test_nao_envia_inscricao_inativa(self, mock_webpush):
+        inscricao = self.criar_inscricao(ativa=False)
+
+        self.assertFalse(enviar_push(inscricao))
+        mock_webpush.assert_not_called()
+
+    @patch("notificacoes.push_services.webpush")
+    def test_desativa_inscricao_expirada(self, mock_webpush):
+        inscricao = self.criar_inscricao()
+
+        for status in (404, 410):
+            with self.subTest(status=status):
+                inscricao.ativa = True
+                inscricao.save()
+
+                response = Mock(status_code=status)
+
+                mock_webpush.side_effect = WebPushException(
+                    "Inscrição expirada",
+                    response=response,
+                )
+
+                self.assertFalse(enviar_push(inscricao))
+
+                inscricao.refresh_from_db()
+                self.assertFalse(inscricao.ativa)
+
+    @patch("notificacoes.push_services.webpush")
+    def test_mantem_inscricao_em_falha_temporaria(
+        self, mock_webpush
+    ):
+        inscricao = self.criar_inscricao()
+
+        for status in (429, 500, 503):
+            with self.subTest(status=status):
+                response = Mock(status_code=status)
+
+                mock_webpush.side_effect = WebPushException(
+                    "Falha temporária",
+                    response=response,
+                )
+
+                self.assertFalse(enviar_push(inscricao))
+
+                inscricao.refresh_from_db()
+                self.assertTrue(inscricao.ativa)
+
+    @patch("notificacoes.push_services.webpush")
+    def test_trata_timeout(self, mock_webpush):
+        inscricao = self.criar_inscricao()
+
+        mock_webpush.side_effect = requests.Timeout()
+
+        self.assertFalse(enviar_push(inscricao))
+
+        inscricao.refresh_from_db()
+        self.assertTrue(inscricao.ativa)
+
+    @patch("notificacoes.push_services.webpush")
+    def test_bloqueia_endpoint_invalido(self, mock_webpush):
+        inscricao = self.criar_inscricao()
+
+        inscricao.endpoint = "https://127.0.0.1/admin/"
+        inscricao.save()
+
+        self.assertFalse(enviar_push(inscricao))
+        mock_webpush.assert_not_called()
+
+    @override_settings(VAPID_PRIVATE_KEY="")
+    @patch("notificacoes.push_services.webpush")
+    def test_configuracao_vapid_incompleta(self, mock_webpush):
+        inscricao = self.criar_inscricao()
+
+        self.assertFalse(enviar_push(inscricao))
+        mock_webpush.assert_not_called()
+
+    @patch("notificacoes.push_services.webpush")
+    def test_envia_apenas_para_inscricoes_ativas_do_usuario(
+        self, mock_webpush
+    ):
+        self.criar_inscricao()
+
+        PushSubscription.objects.create(
+            usuario=self.aluno,
+            endpoint="https://fcm.googleapis.com/teste2",
+            p256dh=self.dados["keys"]["p256dh"],
+            auth=self.dados["keys"]["auth"],
+        )
+
+        PushSubscription.objects.create(
+            usuario=self.aluno,
+            endpoint="https://fcm.googleapis.com/teste3",
+            p256dh=self.dados["keys"]["p256dh"],
+            auth=self.dados["keys"]["auth"],
+            ativa=False,
+        )
+
+        PushSubscription.objects.create(
+            usuario=self.outro_aluno,
+            endpoint="https://fcm.googleapis.com/teste4",
+            p256dh=self.dados["keys"]["p256dh"],
+            auth=self.dados["keys"]["auth"],
+        )
+
+        mock_webpush.return_value.status_code = 201
+
+        resultado = enviar_push_para_usuario(self.aluno)
+
+        self.assertEqual(resultado["enviadas"], 2)
+        self.assertEqual(resultado["falhas"], 0)
+        self.assertEqual(mock_webpush.call_count, 2)
+
+    @patch("notificacoes.push_services.webpush")
+    def test_usuario_sem_inscricoes(self, mock_webpush):
+        resultado = enviar_push_para_usuario(self.aluno)
+
+        self.assertEqual(
+            resultado,
+            {"enviadas": 0, "falhas": 0},
+        )
+
+        mock_webpush.assert_not_called()
+
+    @patch("notificacoes.push_services.webpush")
+    def test_payload_nao_expoe_dados_privados(
+        self, mock_webpush
+    ):
+        inscricao = self.criar_inscricao()
+
+        mock_webpush.return_value.status_code = 201
+
+        enviar_push(inscricao)
+
+        payload = json.loads(
+            mock_webpush.call_args.kwargs["data"]
+        )
+
+        self.assertEqual(
+            payload,
+            {
+                "titulo": "Classroom Boost",
+                "mensagem": "Você possui uma nova notificação.",
+            },
+        )
+
+    @patch("requests.Session.request")
+    def test_bloqueia_redirecionamentos(self, mock_request):
+        with SessaoPushSegura() as sessao:
+            sessao.get(
+                "https://fcm.googleapis.com/teste",
+                allow_redirects=True,
+            )
+
+        self.assertFalse(
+            mock_request.call_args.kwargs["allow_redirects"]
+        )
+
+    @patch("notificacoes.push_services.webpush")
+    def test_redirecionamento_nao_e_sucesso(self, mock_webpush):
+        inscricao = self.criar_inscricao()
+
+        mock_webpush.return_value.status_code = 302
+
+        self.assertFalse(enviar_push(inscricao))
+
+        inscricao.refresh_from_db()
+        self.assertTrue(inscricao.ativa)
+
+
+class PushSessionTests(PushTestBase):
+
+    def test_nova_inscricao_vinculada_a_sessao(self):
+        response = self.post_json(
+            self.url_inscrever,
+            self.dados,
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+        inscricao = PushSubscription.objects.get(
+            endpoint=self.dados["endpoint"],
+        )
+
+        self.assertEqual(
+            self.client.session["push_subscription_id"],
+            inscricao.pk,
+        )
+
+    def test_reativacao_vincula_inscricao_a_sessao(self):
+        inscricao = self.criar_inscricao(ativa=False)
+
+        response = self.post_json(
+            self.url_inscrever,
+            self.dados,
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        inscricao.refresh_from_db()
+
+        self.assertTrue(inscricao.ativa)
+
+        self.assertEqual(
+            self.client.session["push_subscription_id"],
+            inscricao.pk,
+        )
+
+    def test_cancelamento_remove_referencia_da_sessao(self):
+        response = self.post_json(
+            self.url_inscrever,
+            self.dados,
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+        inscricao = PushSubscription.objects.get(
+            endpoint=self.dados["endpoint"],
+        )
+
+        self.assertEqual(
+            self.client.session["push_subscription_id"],
+            inscricao.pk,
+        )
+
+        response = self.post_json(
+            self.url_cancelar,
+            {"endpoint": inscricao.endpoint},
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        inscricao.refresh_from_db()
+
+        self.assertFalse(inscricao.ativa)
+
+        self.assertNotIn(
+            "push_subscription_id",
+            self.client.session,
+        )
+
+    def test_cancelar_outra_inscricao_preserva_sessao(self):
+        response = self.post_json(
+            self.url_inscrever,
+            self.dados,
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+        inscricao_atual = PushSubscription.objects.get(
+            endpoint=self.dados["endpoint"],
+        )
+
+        outra_inscricao = PushSubscription.objects.create(
+            usuario=self.aluno,
+            endpoint="https://fcm.googleapis.com/outro-dispositivo",
+            p256dh=self.dados["keys"]["p256dh"],
+            auth=self.dados["keys"]["auth"],
+        )
+
+        response = self.post_json(
+            self.url_cancelar,
+            {"endpoint": outra_inscricao.endpoint},
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        inscricao_atual.refresh_from_db()
+        outra_inscricao.refresh_from_db()
+
+        self.assertTrue(inscricao_atual.ativa)
+        self.assertFalse(outra_inscricao.ativa)
+
+        self.assertEqual(
+            self.client.session["push_subscription_id"],
+            inscricao_atual.pk,
+        )
+
+
+class PushSchedulingTests(TransactionTestCase):
+
+    def setUp(self):
+        self.professor = Usuario.objects.create_user(
+            username="professor_agendamento",
+            tipo=Usuario.Tipo.PROFESSOR,
+        )
+
+        self.aluno1 = Usuario.objects.create_user(
+            username="aluno1_agendamento",
+            tipo=Usuario.Tipo.ALUNO,
+        )
+
+        self.aluno2 = Usuario.objects.create_user(
+            username="aluno2_agendamento",
+            tipo=Usuario.Tipo.ALUNO,
+        )
+
+        self.disciplina = Disciplina.objects.create(
+            nome="Estrutura de Dados",
+            professor=self.professor,
+        )
+
+        self.disciplina.alunos.add(
+            self.aluno1,
+            self.aluno2,
+        )
+
+        self.atividade = Atividade.objects.create(
+            titulo="Trabalho de Pilhas",
+            disciplina=self.disciplina,
+            prazo=timezone.now() + timedelta(days=3),
+        )
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_envio_ocorre_somente_apos_commit(self, mock_envio):
+
+        with transaction.atomic():
+            notificacoes = criar_notificacoes_da_atividade(
+                self.atividade,
+            )
+
+            agendar_push_das_notificacoes(notificacoes)
+
+            mock_envio.assert_not_called()
+
+        self.assertEqual(mock_envio.call_count, 2)
+
+        self.assertCountEqual(
+            [
+                chamada.args[0].pk
+                for chamada in mock_envio.call_args_list
+            ],
+            [self.aluno1.pk, self.aluno2.pk],
+        )
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_notificacao_existente_nao_dispara_novo_push(
+        self, mock_envio
+    ):
+
+        with transaction.atomic():
+            notificacoes = criar_notificacoes_da_atividade(
+                self.atividade,
+            )
+
+            agendar_push_das_notificacoes(notificacoes)
+
+        self.assertEqual(mock_envio.call_count, 2)
+
+        mock_envio.reset_mock()
+
+        with transaction.atomic():
+            notificacoes = criar_notificacoes_da_atividade(
+                self.atividade,
+            )
+
+            agendar_push_das_notificacoes(notificacoes)
+
+        self.assertEqual(Notificacao.objects.count(), 2)
+
+        mock_envio.assert_not_called()
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_falha_em_um_callback_preserva_demais_envios(
+        self, mock_envio
+    ):
+
+        mock_envio.side_effect = [
+            RuntimeError("Falha simulada no envio"),
+            {"enviadas": 1, "falhas": 0},
+        ]
+
+        with self.assertLogs(
+            "django.db.backends.base",
+            level="ERROR",
+        ):
+            with transaction.atomic():
+                notificacoes = criar_notificacoes_da_atividade(
+                    self.atividade,
+                )
+
+                agendar_push_das_notificacoes(notificacoes)
+
+        self.assertEqual(mock_envio.call_count, 2)
+        self.assertEqual(Notificacao.objects.count(), 2)
+
+        self.assertTrue(
+            Atividade.objects.filter(
+                pk=self.atividade.pk,
+            ).exists()
+        )

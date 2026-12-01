@@ -3,6 +3,8 @@ from django.urls import path
 
 from . import views
 
+from usuarios.views import LogoutComPushView
+
 app_name = "usuarios"
 
 urlpatterns = [
@@ -28,6 +30,6 @@ urlpatterns = [
         ),
         name="login",
     ),
-    path("conta/sair/", auth_views.LogoutView.as_view(), name="logout"),
+    path("conta/sair/", LogoutComPushView.as_view(), name="logout"),
     path("conta/cadastro/", views.cadastro_aluno, name="cadastro"),
 ]
