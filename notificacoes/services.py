@@ -65,9 +65,12 @@ def marcar_como_visualizado(notificacao_id, usuario):
                 update_fields=["visualizada", "visualizada_em"],
             )
 
-            if notificacao.prioridade in (
-                Notificacao.Prioridade.IMPORTANTE,
-                Notificacao.Prioridade.URGENTE,
+            if (
+                notificacao.tipo == Notificacao.Tipo.NOVA_ATIVIDADE
+                and notificacao.prioridade in (
+                    Notificacao.Prioridade.IMPORTANTE,
+                    Notificacao.Prioridade.URGENTE,
+                )
             ):
                 conceder_xp(
                     aluno=usuario,

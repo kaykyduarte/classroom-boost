@@ -2,9 +2,10 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
+from django.db.models import Exists, OuterRef
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.http import require_http_methods
+from django.views.decorators.http import require_http_methods, require_POST
 
 from notificacoes.services import criar_notificacoes_da_atividade
 from usuarios.models import Usuario
@@ -13,7 +14,7 @@ from notificacoes.push_services import (
 )
 
 from .forms import AtividadeForm
-from .models import Atividade
+from .models import Atividade, ConclusaoAtividade
 
 
 def _atividades_do_usuario(usuario):
@@ -31,6 +32,10 @@ def lista_atividades(request):
         .select_related("disciplina", "disciplina__professor")
         .order_by("prazo", "pk")
     )
+    if request.user.tipo == Usuario.Tipo.ALUNO:
+        atividades = atividades.annotate(concluida=Exists(
+            ConclusaoAtividade.objects.filter(aluno=request.user, atividade_id=OuterRef("pk"))
+        ))
     return render(request, "atividades/lista.html", {"atividades": atividades})
 
 
@@ -41,7 +46,31 @@ def detalhe_atividade(request, atividade_id):
         .select_related("disciplina", "disciplina__professor"),
         pk=atividade_id,
     )
-    return render(request, "atividades/detalhe.html", {"atividade": atividade})
+    contexto = {"atividade": atividade}
+    if request.user.tipo == Usuario.Tipo.ALUNO:
+        contexto["conclusao"] = ConclusaoAtividade.objects.filter(
+            aluno=request.user, atividade=atividade,
+        ).first()
+    return render(request, "atividades/detalhe.html", contexto)
+
+
+@login_required
+@require_POST
+def concluir_atividade(request, atividade_id):
+    if request.user.tipo != Usuario.Tipo.ALUNO:
+        raise PermissionDenied("Somente alunos podem concluir atividades.")
+    with transaction.atomic():
+        # O gerador de lembretes usa o mesmo bloqueio antes de consultar conclusões.
+        atividade = get_object_or_404(
+            _atividades_do_usuario(request.user).select_for_update(),
+            pk=atividade_id,
+        )
+        _, criada = ConclusaoAtividade.objects.get_or_create(
+            aluno=request.user, atividade=atividade,
+        )
+    if criada:
+        messages.success(request, "Atividade marcada como concluída.")
+    return redirect("atividades:detalhe", atividade_id=atividade.pk)
 
 
 @login_required

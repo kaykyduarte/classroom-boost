@@ -11,7 +11,7 @@ from gamificacao.models import EventoXP, Progresso
 from notificacoes.models import Notificacao
 from notificacoes.services import criar_notificacoes_da_atividade
 
-from .models import Atividade, Disciplina
+from .models import Atividade, Disciplina, ConclusaoAtividade
 
 
 class AtividadeViewTests(TestCase):
@@ -430,6 +430,8 @@ class CriarAtividadeViewTests(TestCase):
 
         mock_envio.assert_not_called()
 
+
+
     @patch("notificacoes.push_services.enviar_push_para_usuario")
     def test_turma_sem_alunos_nao_agenda_push(self, mock_envio):
         self.disciplina.alunos.clear()
@@ -486,3 +488,171 @@ class CriarAtividadeViewTests(TestCase):
         self.assertEqual(len(callbacks), 0)
 
         mock_envio.assert_not_called()
+
+
+class ConclusaoAtividadeTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        AtividadeViewTests.setUpTestData.__func__(cls)
+
+    def setUp(self):
+        AtividadeViewTests.setUp(self)
+        self.url_concluir = reverse("atividades:concluir", args=[self.atividade.pk])
+
+    def test_conclusao_idempotente(self):
+        self.client.force_login(self.aluno)
+        for _ in range(2):
+            self.assertRedirects(self.client.post(self.url_concluir), self.url_detalhe)
+        self.assertEqual(ConclusaoAtividade.objects.filter(aluno=self.aluno, atividade=self.atividade).count(), 1)
+        self.assertFalse(EventoXP.objects.exists())
+        self.assertContains(self.client.get(self.url_detalhe), "Concluída")
+        self.assertContains(self.client.get(self.url_lista), "Concluída")
+
+    def test_conclusao_exige_login(self):
+        self.assertEqual(self.client.post(self.url_concluir).status_code, 302)
+        self.assertFalse(ConclusaoAtividade.objects.exists())
+
+    def test_conclusao_restrita_a_matriculados(self):
+        self.client.force_login(self.aluno2)
+        self.assertEqual(self.client.post(self.url_concluir).status_code, 404)
+        self.client.force_login(self.professor)
+        self.assertEqual(self.client.post(self.url_concluir).status_code, 403)
+        self.assertFalse(ConclusaoAtividade.objects.exists())
+
+    def test_conclusao_exige_post_e_csrf(self):
+        self.client.force_login(self.aluno)
+        self.assertEqual(self.client.get(self.url_concluir).status_code, 405)
+        cliente = Client(enforce_csrf_checks=True)
+        cliente.force_login(self.aluno)
+        self.assertEqual(cliente.post(self.url_concluir).status_code, 403)
+        self.assertFalse(ConclusaoAtividade.objects.exists())
+
+    def test_painel_aluno_reflete_conclusao(self):
+        self.client.force_login(self.aluno)
+        self.client.post(self.url_concluir)
+        resposta = self.client.get(reverse("usuarios:painel"))
+        self.assertEqual(resposta.context["concluidas_total"], 1)
+        self.assertEqual(resposta.context["taxa_conclusao"], 50)
+
+    def test_metricas_professor_isoladas_por_turma(self):
+        ConclusaoAtividade.objects.create(aluno=self.aluno, atividade=self.atividade)
+        ConclusaoAtividade.objects.create(aluno=self.aluno2, atividade=self.atividade2)
+        criar_notificacoes_da_atividade(self.atividade)
+        criar_notificacoes_da_atividade(self.atividade2)
+        Notificacao.objects.filter(atividade=self.atividade).update(visualizada=True)
+        self.client.force_login(self.professor)
+        contexto = self.client.get(reverse("usuarios:painel")).context
+        self.assertEqual(contexto["conclusoes_possiveis"], 2)
+        self.assertEqual(contexto["conclusoes_total"], 1)
+        self.assertEqual(contexto["taxa_conclusao"], 50)
+        self.assertEqual(contexto["avisos_total"], 1)
+        self.assertEqual(contexto["taxa_visualizacao"], 100)
+
+    def test_conclusao_ignora_aluno_informado_no_post(self):
+        self.disciplina.alunos.add(self.aluno2)
+        self.client.force_login(self.aluno)
+        response = self.client.post(self.url_concluir, {"aluno_id": self.aluno2.pk})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(ConclusaoAtividade.objects.get().aluno, self.aluno)
+
+    def test_repeticao_preserva_data_da_conclusao(self):
+        self.client.force_login(self.aluno)
+        self.client.post(self.url_concluir)
+        conclusao = ConclusaoAtividade.objects.get()
+        primeira_data = conclusao.concluida_em
+        self.client.post(self.url_concluir)
+        conclusao.refresh_from_db()
+        self.assertEqual(conclusao.concluida_em, primeira_data)
+
+    def test_banco_impede_conclusao_duplicada(self):
+        from django.db import IntegrityError
+
+        ConclusaoAtividade.objects.create(aluno=self.aluno, atividade=self.atividade)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            ConclusaoAtividade.objects.create(aluno=self.aluno, atividade=self.atividade)
+        self.assertEqual(ConclusaoAtividade.objects.count(), 1)
+
+
+class IndicadoresAcompanhamentoTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        AtividadeViewTests.setUpTestData.__func__(cls)
+
+    def painel(self, usuario):
+        self.client.force_login(usuario)
+        resposta = self.client.get(reverse("usuarios:painel"))
+        self.assertEqual(resposta.status_code, 200)
+        return resposta.context
+
+    def test_progresso_aluno_ignora_conclusoes_de_outro(self):
+        self.disciplina.alunos.add(self.aluno2)
+        ConclusaoAtividade.objects.create(aluno=self.aluno2, atividade=self.atividade)
+        contexto = self.painel(self.aluno)
+        self.assertEqual(contexto["concluidas_total"], 0)
+        self.assertEqual(contexto["pendentes_total"], 2)
+        self.assertEqual(contexto["taxa_conclusao"], 0)
+
+    def test_progresso_ignora_disciplina_sem_matricula_atual(self):
+        ConclusaoAtividade.objects.create(aluno=self.aluno, atividade=self.atividade)
+        self.disciplina.alunos.remove(self.aluno)
+        contexto = self.painel(self.aluno)
+        for campo in ("atividades_total", "concluidas_total", "pendentes_total", "taxa_conclusao"):
+            self.assertEqual(contexto[campo], 0)
+        self.assertTrue(ConclusaoAtividade.objects.exists())
+
+    def test_professor_sem_atividades_tem_indicadores_zerados(self):
+        professor = get_user_model().objects.create_user(username="sem_turma", tipo="PROFESSOR")
+        contexto = self.painel(professor)
+        for campo in ("conclusoes_possiveis", "conclusoes_total", "taxa_conclusao",
+                      "avisos_total", "avisos_lidos", "taxa_visualizacao"):
+            self.assertEqual(contexto[campo], 0)
+
+    def test_professor_sem_alunos_tem_indicadores_zerados(self):
+        self.disciplina.alunos.clear()
+        contexto = self.painel(self.professor)
+        self.assertEqual(contexto["atividades_total"], 2)
+        self.assertEqual(contexto["conclusoes_possiveis"], 0)
+        self.assertEqual(contexto["taxa_conclusao"], 0)
+        self.assertEqual(contexto["taxa_visualizacao"], 0)
+
+    def test_indicadores_excluem_historico_de_aluno_desmatriculado(self):
+        ConclusaoAtividade.objects.create(aluno=self.aluno, atividade=self.atividade)
+        criar_notificacoes_da_atividade(self.atividade)
+        Notificacao.objects.update(visualizada=True)
+        self.disciplina.alunos.remove(self.aluno)
+        contexto = self.painel(self.professor)
+        self.assertEqual(contexto["conclusoes_total"], 0)
+        self.assertEqual(contexto["avisos_total"], 0)
+        self.assertEqual(contexto["taxa_visualizacao"], 0)
+        self.assertTrue(Notificacao.objects.exists())
+        self.assertTrue(ConclusaoAtividade.objects.exists())
+
+    def test_metricas_restringem_atividades_do_professor_e_do_recorte(self):
+        from usuarios.metricas import metricas_professor
+
+        ConclusaoAtividade.objects.create(aluno=self.aluno, atividade=self.atividade)
+        ConclusaoAtividade.objects.create(aluno=self.aluno2, atividade=self.atividade2)
+        criar_notificacoes_da_atividade(self.atividade)
+        criar_notificacoes_da_atividade(self.atividade2)
+        metricas = metricas_professor(self.professor, Atividade.objects.all())
+        self.assertEqual(metricas["conclusoes_possiveis"], 2)
+        self.assertEqual(metricas["conclusoes_total"], 1)
+        self.assertEqual(metricas["avisos_total"], 1)
+        recorte = metricas_professor(
+            self.professor, Atividade.objects.filter(pk=self.atividade_antecipada.pk),
+        )
+        self.assertEqual(recorte["conclusoes_possiveis"], 1)
+        self.assertEqual(recorte["conclusoes_total"], 0)
+        self.assertEqual(recorte["avisos_total"], 0)
+
+    def test_lembretes_nao_inflam_taxa_de_visualizacao_de_publicacoes(self):
+        criar_notificacoes_da_atividade(self.atividade)
+        Notificacao.objects.create(
+            destinatario=self.aluno, atividade=self.atividade,
+            tipo=Notificacao.Tipo.LEMBRETE_24H, titulo="Lembrete", mensagem="Prazo",
+            visualizada=True,
+        )
+        contexto = self.painel(self.professor)
+        self.assertEqual(contexto["avisos_total"], 1)
+        self.assertEqual(contexto["avisos_lidos"], 0)
+        self.assertEqual(contexto["taxa_visualizacao"], 0)

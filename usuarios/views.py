@@ -8,7 +8,8 @@ from django.views.decorators.http import require_http_methods
 from django.contrib.auth.views import LogoutView
 from django.utils import timezone
 
-from atividades.models import Atividade, Disciplina
+from atividades.models import Atividade, Disciplina, ConclusaoAtividade
+from .metricas import metricas_professor, percentual
 from gamificacao.models import Progresso
 from notificacoes.models import Notificacao, PushSubscription
 from notificacoes.services import criar_notificacoes_da_atividade
@@ -49,6 +50,15 @@ def painel(request):
             .values_list("xp_total", flat=True)
             .first() or 0,
         }
+        concluidas = ConclusaoAtividade.objects.filter(
+            aluno=usuario, atividade__in=atividades,
+        ).count()
+        total = atividades.count()
+        contexto.update({
+            "concluidas_total": concluidas,
+            "pendentes_total": total - concluidas,
+            "taxa_conclusao": percentual(concluidas, total),
+        })
         template = "usuarios/painel_aluno.html"
     elif usuario.tipo == Usuario.Tipo.PROFESSOR or usuario.is_staff:
         atividades = Atividade.objects.filter(disciplina__professor=usuario)
@@ -62,6 +72,7 @@ def painel(request):
                 disciplinas_matriculadas__professor=usuario,
             ).distinct().count(),
         }
+        contexto.update(metricas_professor(usuario, atividades))
         template = "usuarios/painel_professor.html"
     else:
         raise PermissionDenied("Seu usuário não possui um perfil de aluno ou professor.")

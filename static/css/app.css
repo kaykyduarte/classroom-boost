@@ -119,3 +119,13 @@
 .form-errors,.field-error{color:#c5221f;font-size:11px;margin:8px 0}
 @media(max-width:900px){.chat-inbox-grid{grid-template-columns:1fr}}
 @media(max-width:600px){.chat-conversation-header{padding:15px}.chat-private-label{font-size:0;padding:7px}.chat-private-label:first-letter{font-size:12px}.chat-message-history{padding:17px 12px;min-height:250px}.chat-message{max-width:90%}.chat-composer{padding:14px}.chat-composer-footer{align-items:flex-end;flex-direction:column}.chat-composer-footer .button{width:100%;justify-content:center}.chat-thread-row{gap:10px}.chat-roster-row{flex-wrap:wrap}.chat-roster-row .text-button{margin-left:53px}}
+
+/* Acompanhamento de atividades */
+.completion-chip{display:inline-block;justify-self:start;border-radius:16px;padding:3px 9px;font-size:11px;font-weight:600;margin-top:5px}
+.completion-chip.done{background:#e6f4ea;color:#137333}.completion-chip.pending{background:#fef7e0;color:#8a5b00}
+.engagement-card{margin-bottom:24px}.engagement-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.engagement-grid article{border:1px solid #e5e8ed;border-radius:12px;padding:18px;display:grid;gap:9px}.engagement-grid article>span{color:var(--muted)}
+.engagement-grid strong{font-size:30px;color:var(--blue);line-height:1.2}.engagement-grid progress{width:100%;height:12px;accent-color:var(--blue)}
+.engagement-grid article:nth-child(2) progress{accent-color:var(--green)}.engagement-grid article:nth-child(2) strong{color:var(--green)}
+.engagement-grid small,.engagement-note{font-size:12px;color:var(--muted)}.engagement-note{margin:14px 0 0}
+@media(max-width:600px){.engagement-grid{grid-template-columns:1fr}}

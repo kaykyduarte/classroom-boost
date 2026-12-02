@@ -25,6 +25,9 @@
         <span class="activity-file-icon" aria-hidden="true">▤</span>
         <span class="activity-item-copy">
           <b>{{ atividade.titulo }}</b>
+          {% if user.tipo == 'ALUNO' %}
+            {% if atividade.concluida %}<span class="completion-chip done">✓ Concluída</span>{% else %}<span class="completion-chip pending">Pendente</span>{% endif %}
+          {% endif %}
           <small>{{ atividade.disciplina.nome }} · Prof. {{ atividade.disciplina.professor.get_full_name|default:atividade.disciplina.professor.username }}</small>
         </span>
         <span class="activity-date"><small>Prazo</small><b>{{ atividade.prazo|date:"d/m/Y · H:i" }}</b></span>
