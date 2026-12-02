@@ -3,7 +3,12 @@ from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
 
+from atividades.models import ConclusaoAtividade
+from notificacoes.models import Notificacao
+
+from .configuracao import NIVEIS
 from .models import EventoXP, Progresso
+from .progressao import calcular_medalhas, calcular_nivel
 
 
 def conceder_xp(*, aluno, codigo, referencia_id, quantidade):
@@ -52,3 +57,41 @@ def conceder_xp(*, aluno, codigo, referencia_id, quantidade):
             progresso.refresh_from_db(fields=["xp_total", "atualizado_em"])
 
         return evento, criado
+
+
+def _consultar_indicadores(aluno):
+    """Três consultas para todas as medalhas, considerando o histórico do aluno."""
+    return {
+        "xp_total": (
+            Progresso.objects.filter(aluno=aluno)
+            .values_list("xp_total", flat=True).first() or 0
+        ),
+        "notificacoes_visualizadas": Notificacao.objects.filter(
+            destinatario=aluno, visualizada=True,
+        ).count(),
+        "atividades_concluidas": ConclusaoAtividade.objects.filter(aluno=aluno).count(),
+    }
+
+
+def obter_conquistas(aluno):
+    """Consulta conquistas individuais sem criar registros ou conceder XP."""
+    if not getattr(aluno, "pk", None) or getattr(aluno, "tipo", None) != "ALUNO":
+        raise ValidationError("Somente alunos cadastrados podem consultar conquistas.")
+
+    indicadores = _consultar_indicadores(aluno)
+    nivel = calcular_nivel(indicadores["xp_total"])
+    medalhas = calcular_medalhas(indicadores)
+    return {
+        "nivel": nivel,
+        "medalhas": medalhas,
+        "conquistas_total": sum(medalha["conquistada"] for medalha in medalhas),
+        "medalhas_total": len(medalhas),
+        "niveis": [
+            {
+                **configuracao,
+                "atual": configuracao["numero"] == nivel["numero"],
+                "alcancado": indicadores["xp_total"] >= configuracao["xp_minimo"],
+            }
+            for configuracao in NIVEIS
+        ],
+    }

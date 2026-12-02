@@ -33,9 +33,14 @@
       <a class="sidebar-link {% if request.resolver_match.app_name == 'chat' %}active{% endif %}" href="{% url 'chat:caixa_entrada' %}">
         <span class="nav-icon" aria-hidden="true">✉</span><span>Mensagens</span>
       </a>
-      <a class="sidebar-link {% if request.resolver_match.app_name == 'gamificacao' %}active{% endif %}" href="{% url 'gamificacao:ranking' %}">
+      <a class="sidebar-link {% if request.resolver_match.app_name == 'gamificacao' and request.resolver_match.url_name == 'ranking' %}active{% endif %}" href="{% url 'gamificacao:ranking' %}">
         <span class="nav-icon" aria-hidden="true">★</span><span>Ranking</span>
       </a>
+      {% if user.tipo == 'ALUNO' %}
+        <a class="sidebar-link {% if request.resolver_match.app_name == 'gamificacao' and request.resolver_match.url_name == 'conquistas' %}active{% endif %}" href="{% url 'gamificacao:conquistas' %}">
+          <span class="nav-icon" aria-hidden="true">🏅</span><span>Minhas conquistas</span>
+        </a>
+      {% endif %}
       {% if user.is_staff %}
         <div class="sidebar-divider"></div>
         <a class="sidebar-link" href="{% url 'admin:index' %}">

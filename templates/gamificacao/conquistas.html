@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% load l10n %}
+
+{% block title %}Minhas conquistas | Classroom Boost{% endblock %}
+
+{% block content %}
+<div class="page-heading">
+  <div>
+    <span class="eyebrow">CADA PASSO CONTA</span>
+    <h1>Minhas conquistas</h1>
+    <p class="muted">Acompanhe sua evolução e reconheça o que você já conquistou.</p>
+  </div>
+  <a class="button button-outline" href="{% url 'gamificacao:ranking' %}">★ Ver ranking de XP</a>
+</div>
+
+<section class="achievement-hero" aria-labelledby="nivel-atual">
+  <div class="achievement-level-icon" aria-hidden="true">{{ nivel.icone }}</div>
+  <div class="achievement-hero-main">
+    <span class="eyebrow">SUA JORNADA DE APRENDIZAGEM</span>
+    <h2 id="nivel-atual">Nível {{ nivel.numero }} · {{ nivel.nome }}</h2>
+    <p>Seu ritmo, suas conquistas. Continue participando para evoluir.</p>
+    {% include "gamificacao/_progresso_nivel.html" with nivel=nivel only %}
+  </div>
+  <div class="achievement-hero-stats">
+    <div><span>Experiência acumulada</span><strong>{{ nivel.xp_total }} <small>XP</small></strong></div>
+    <div><span>Medalhas conquistadas</span><strong>{{ conquistas_total }} <small>de {{ medalhas_total }}</small></strong></div>
+  </div>
+</section>
+
+<section class="achievement-section" aria-labelledby="medalhas-titulo">
+  <div class="section-heading">
+    <div><h2 id="medalhas-titulo">Sua coleção de medalhas</h2><p>Pequenas ações que marcam a sua jornada.</p></div>
+    <span class="count-pill">{{ conquistas_total }} de {{ medalhas_total }} conquistadas</span>
+  </div>
+  <div class="achievement-grid">
+    {% for medalha in medalhas %}
+      <article class="achievement-card {% if medalha.conquistada %}is-unlocked{% else %}is-locked{% endif %}" aria-labelledby="medalha-{{ medalha.codigo }}">
+        <div class="achievement-card-top">
+          <span class="achievement-medal" aria-hidden="true">{{ medalha.icone }}</span>
+          <span class="achievement-status">{% if medalha.conquistada %}✓ Conquistada{% else %}🔒 Bloqueada{% endif %}</span>
+        </div>
+        <h3 id="medalha-{{ medalha.codigo }}">{{ medalha.nome }}</h3>
+        <p>{{ medalha.descricao }}</p>
+        <div class="achievement-card-progress">
+          <div><span>{% if medalha.conquistada %}Meta alcançada{% else %}Seu progresso{% endif %}</span><strong>{{ medalha.progresso_limitado }} / {{ medalha.meta }}{% if medalha.indicador == 'xp_total' %} XP{% endif %}</strong></div>
+          <progress max="100" value="{{ medalha.percentual_progresso|unlocalize }}" aria-label="Progresso da medalha {{ medalha.nome }}">{{ medalha.percentual_progresso|floatformat:"-1" }}%</progress>
+        </div>
+      </article>
+    {% endfor %}
+  </div>
+  <p class="achievement-note">As medalhas reconhecem seu histórico e não concedem XP adicional. Conclusões são autodeclaradas e não comprovam entrega ou correção de atividades.</p>
+</section>
+
+<section class="content-card achievement-section" aria-labelledby="niveis-titulo">
+  <div class="section-heading"><div><h2 id="niveis-titulo">Seu caminho até Mestre</h2><p>Cinco níveis para acompanhar sua evolução de XP.</p></div></div>
+  <ol class="achievement-levels">
+    {% for etapa in niveis %}
+      <li class="achievement-level-step {% if etapa.atual %}is-current{% elif etapa.alcancado %}is-reached{% endif %}" {% if etapa.atual %}aria-current="step"{% endif %}>
+        <span class="achievement-step-icon" aria-hidden="true">{{ etapa.icone }}</span>
+        <small>Nível {{ etapa.numero }}</small><strong>{{ etapa.nome }}</strong><span>{{ etapa.xp_minimo }} XP</span>
+        <b>{% if etapa.atual %}Seu nível{% elif etapa.alcancado %}✓ Alcançado{% else %}A alcançar{% endif %}</b>
+      </li>
+    {% endfor %}
+  </ol>
+</section>
+{% endblock %}
