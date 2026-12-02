@@ -131,6 +131,7 @@
 @media(max-width:600px){.engagement-grid{grid-template-columns:1fr}}
 
 /* Níveis de experiência e coleção individual de medalhas */
+.demo-banner{padding:7px 16px;background:#fff7df;color:#684d12;text-align:center;font-size:12px;border-bottom:1px solid #f0e2b8}
 .achievement-hero .eyebrow{color:#174ea6}
 .achievement-hero{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:28px;padding:30px;border:1px solid #dce7df;border-radius:var(--radius);background:linear-gradient(115deg,#eff8f1,#f5f9ff);margin-bottom:30px}
 .achievement-level-icon{width:104px;height:104px;display:grid;place-items:center;border:6px solid #fff;border-radius:50%;background:#e0efdf;font-size:48px;box-shadow:0 3px 14px rgba(24,128,56,.09)}
