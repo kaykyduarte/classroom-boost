@@ -1,0 +1,16 @@
+{% load l10n %}
+<div class="xp-level-progress">
+  <div class="xp-progress-copy">
+    {% if nivel.maximo %}
+      <strong>Nível máximo alcançado!</strong><span>{{ nivel.xp_total }} XP acumulados</span>
+    {% else %}
+      <span>Próximo nível: <strong>{{ nivel.proximo_nivel.nome }}</strong></span>
+      <strong>Faltam {{ nivel.xp_restante }} XP</strong>
+    {% endif %}
+  </div>
+  <progress max="100" value="{{ nivel.percentual_progresso|unlocalize }}" aria-label="Evolução de XP no nível {{ nivel.nome }}">{{ nivel.percentual_progresso|floatformat:"-1" }}%</progress>
+  <div class="xp-progress-range">
+    <span>{{ nivel.xp_minimo }} XP · {{ nivel.nome }}</span>
+    <span>{% if nivel.maximo %}100% · Mestre{% else %}{{ nivel.xp_proximo_nivel }} XP · {{ nivel.proximo_nivel.nome }}{% endif %}</span>
+  </div>
+</div>

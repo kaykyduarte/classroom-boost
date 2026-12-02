@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from atividades.models import Atividade, Disciplina, ConclusaoAtividade
 from .metricas import metricas_professor, percentual
-from gamificacao.models import Progresso
+from gamificacao.services import obter_conquistas
 from notificacoes.models import Notificacao, PushSubscription
 from notificacoes.services import criar_notificacoes_da_atividade
 
@@ -45,10 +45,10 @@ def painel(request):
             destinatario=usuario,
             atividade__disciplina__alunos=usuario,
         )
+        conquistas = obter_conquistas(usuario)
         contexto = {
-            "pontos": Progresso.objects.filter(aluno=usuario)
-            .values_list("xp_total", flat=True)
-            .first() or 0,
+            "pontos": conquistas["nivel"]["xp_total"],
+            "gamificacao": conquistas,
         }
         concluidas = ConclusaoAtividade.objects.filter(
             aluno=usuario, atividade__in=atividades,

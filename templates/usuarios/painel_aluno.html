@@ -29,6 +29,22 @@
     <article class="metric-card"><span class="metric-icon metric-yellow">★</span><div><span class="metric-label">Meu XP</span><strong>{{ pontos }}</strong></div><small>experiência acumulada</small></article>
   </section>
 
+  <section class="content-card gamification-summary" aria-labelledby="evolucao-xp-titulo">
+    <div class="gamification-summary-main">
+      <div class="gamification-summary-heading">
+        <span class="gamification-summary-icon" aria-hidden="true">{{ gamificacao.nivel.icone }}</span>
+        <div><span class="eyebrow">EVOLUÇÃO DE XP</span><h2 id="evolucao-xp-titulo">Nível {{ gamificacao.nivel.numero }} · {{ gamificacao.nivel.nome }}</h2><p>{{ pontos }} XP acumulados na sua jornada</p></div>
+      </div>
+      {% include "gamificacao/_progresso_nivel.html" with nivel=gamificacao.nivel only %}
+    </div>
+    <div class="gamification-summary-collection">
+      <span class="gamification-collection-icon" aria-hidden="true">🏅</span>
+      <strong>{{ gamificacao.conquistas_total }} de {{ gamificacao.medalhas_total }}</strong>
+      <span>medalhas conquistadas</span>
+      <a class="button button-outline" href="{% url 'gamificacao:conquistas' %}">Ver minhas conquistas →</a>
+    </div>
+  </section>
+
   {% include "usuarios/_resumo_turmas.html" %}
   {% include "usuarios/_resumo_atualizacoes.html" %}
 </div>

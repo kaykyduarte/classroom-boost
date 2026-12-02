@@ -28,6 +28,7 @@
       <span class="list-main">
         <b>{{ aluno.get_full_name|default:aluno.username }}</b>
         <small>{% if aluno.pk == user.pk %}Você{% else %}Aluno{% endif %}</small>
+        <span class="ranking-level"><span aria-hidden="true">{{ aluno.nivel.icone }}</span> Nível {{ aluno.nivel.numero }} · {{ aluno.nivel.nome }}</span>
       </span>
       <strong class="rank-points">{{ aluno.total_pontos }} XP</strong>
     </div>
