@@ -13,6 +13,8 @@ class Notificacao(models.Model):
     class Tipo(models.TextChoices):
         NOVA_ATIVIDADE = "NOVA_ATIVIDADE", "Nova atividade"
         LEMBRETE_PRAZO = "LEMBRETE_PRAZO", "Lembrete de prazo"
+        LEMBRETE_48H = "LEMBRETE_48H", "Lembrete de 48 horas"
+        LEMBRETE_24H = "LEMBRETE_24H", "Lembrete de 24 horas"
 
     tipo = models.CharField(
     max_length=20,

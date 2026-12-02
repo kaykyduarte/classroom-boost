@@ -20,5 +20,21 @@
   <p>{{ atividade.descricao|default:"Nenhuma descrição adicional."|linebreaksbr }}</p>
 </section>
 
+{% if user.tipo == 'ALUNO' %}
+<section class="panel">
+  <h2>Meu acompanhamento</h2>
+  {% if conclusao %}
+    <p><span class="completion-chip done">✓ Concluída</span></p>
+    <p class="muted">Registrada em {{ conclusao.concluida_em|date:"d/m/Y H:i" }}.</p>
+  {% else %}
+    <p class="muted">Ao finalizar sua tarefa, registre a conclusão para interromper novos lembretes.</p>
+    <form method="post" action="{% url 'atividades:concluir' atividade.pk %}">
+      {% csrf_token %}
+      <button class="button button-blue" type="submit">✓ Marcar como concluída</button>
+    </form>
+  {% endif %}
+  <small class="muted">Registro pessoal; não equivale à entrega ou correção pelo professor.</small>
+</section>
+{% endif %}
 <a class="button button-outline" href="{% url 'usuarios:detalhe_disciplina' atividade.disciplina_id %}">Ver turma</a>
 {% endblock %}

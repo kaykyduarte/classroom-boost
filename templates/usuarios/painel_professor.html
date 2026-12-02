@@ -24,6 +24,18 @@
   <article class="metric-card"><span class="metric-icon metric-orange">◷</span><div><span class="metric-label">Alunos</span><strong>{{ alunos_total }}</strong></div><small>alunos distintos matriculados</small></article>
 </section>
 
+<section class="content-card engagement-card">
+  <div class="section-heading"><div><h2>Acompanhamento acadêmico</h2><p>Indicadores das matrículas atuais nas suas turmas.</p></div></div>
+  <div class="engagement-grid">
+    <article><span>Visualização de avisos de publicação</span><strong>{% if avisos_total %}{{ taxa_visualizacao }}%{% else %}—{% endif %}</strong>
+      <progress max="100" value="{{ taxa_visualizacao }}" aria-label="Taxa de visualização"></progress>
+      <small>{{ avisos_lidos }} de {{ avisos_total }} avisos internos marcados como lidos</small></article>
+    <article><span>Conclusão autodeclarada de atividades</span><strong>{% if conclusoes_possiveis %}{{ taxa_conclusao }}%{% else %}—{% endif %}</strong>
+      <progress max="100" value="{{ taxa_conclusao }}" aria-label="Taxa de conclusão"></progress>
+      <small>{{ conclusoes_total }} de {{ conclusoes_possiveis }} registros possíveis</small></article>
+  </div>
+  <p class="muted engagement-note">Conclusões autodeclaradas não comprovam entrega ou correção de atividades. Visualização não comprova leitura integral nem entrega do push.</p>
+</section>
 {% include "usuarios/_resumo_turmas.html" %}
 {% include "usuarios/_resumo_atualizacoes.html" %}
 {% endblock %}

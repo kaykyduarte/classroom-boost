@@ -9,6 +9,12 @@
       <span class="eyebrow">SEU ESPAÇO DE APRENDIZAGEM</span>
       <h1>Olá, {{ user.first_name|default:user.username }}!</h1>
       <p>Acompanhe suas turmas, os prazos das atividades e suas conquistas.</p>
+      <div class="student-progress-summary">
+        <div class="student-progress-label"><span>Meu progresso autodeclarado</span><strong>{{ taxa_conclusao }}%</strong></div>
+        <div class="student-progress-track" role="progressbar" aria-label="Conclusão autodeclarada de atividades" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ taxa_conclusao }}"><span style="width: {{ taxa_conclusao }}%"></span></div>
+        <small>{{ concluidas_total }} de {{ atividades_total }} atividades concluídas · {{ pendentes_total }} pendentes</small>
+        <small>Não comprova entrega ou correção pelo professor.</small>
+      </div>
     </div>
     <div class="welcome-actions">
       <a class="button button-outline" href="{% url 'gamificacao:ranking' %}">★ Ver ranking de XP</a>

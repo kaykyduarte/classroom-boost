@@ -233,6 +233,34 @@ class NotificacaoTests(TestCase):
         self.assertEqual(self.progresso.xp_total, 0)
         self.assertEqual(EventoXP.objects.count(), 0)
 
+    def test_lembretes_importantes_ou_urgentes_nao_concedem_xp(self):
+        for tipo in (
+            Notificacao.Tipo.LEMBRETE_PRAZO,
+            Notificacao.Tipo.LEMBRETE_48H,
+            Notificacao.Tipo.LEMBRETE_24H,
+        ):
+            for prioridade in (
+                Notificacao.Prioridade.IMPORTANTE,
+                Notificacao.Prioridade.URGENTE,
+            ):
+                with self.subTest(tipo=tipo, prioridade=prioridade):
+                    self.notificacao.tipo = tipo
+                    self.notificacao.prioridade = prioridade
+                    self.notificacao.visualizada = False
+                    self.notificacao.visualizada_em = None
+                    self.notificacao.save(update_fields=[
+                        "tipo", "prioridade", "visualizada", "visualizada_em",
+                    ])
+
+                    marcar_como_visualizado(self.notificacao.pk, self.aluno1)
+
+                    self.notificacao.refresh_from_db()
+                    self.progresso.refresh_from_db()
+                    self.assertTrue(self.notificacao.visualizada)
+                    self.assertIsNotNone(self.notificacao.visualizada_em)
+                    self.assertEqual(self.progresso.xp_total, 0)
+                    self.assertFalse(EventoXP.objects.exists())
+
     def test_notificacao_importante_concede_10_xp(self):
         self.notificacao.prioridade = Notificacao.Prioridade.IMPORTANTE
         self.notificacao.save(update_fields=["prioridade"])
@@ -1482,3 +1510,209 @@ class PushSchedulingTests(TransactionTestCase):
                 pk=self.atividade.pk,
             ).exists()
         )
+
+
+class LembretesPrazoTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.professor = Usuario.objects.create_user(username="prof_lembrete", tipo="PROFESSOR")
+        cls.aluno = Usuario.objects.create_user(username="aluno_lembrete", tipo="ALUNO")
+        cls.outro = Usuario.objects.create_user(username="outro_lembrete", tipo="ALUNO")
+        cls.disciplina = Disciplina.objects.create(nome="IA", professor=cls.professor)
+        cls.disciplina.alunos.add(cls.aluno)
+        cls.agora = timezone.now()
+        cls.atividade = Atividade.objects.create(titulo="Projeto", disciplina=cls.disciplina,
+                                               prazo=cls.agora + timedelta(hours=36))
+
+    def gerar(self, agora=None):
+        from .lembretes import gerar_lembretes
+        return gerar_lembretes(agora=self.agora if agora is None else agora, enviar_push=False)
+
+    def test_janelas_e_idempotencia(self):
+        self.assertEqual(self.gerar(), 1)
+        self.assertEqual(self.gerar(), 0)
+        self.assertEqual(self.gerar(self.agora + timedelta(hours=12)), 1)
+        self.assertEqual(self.gerar(self.agora + timedelta(hours=12)), 0)
+        self.assertCountEqual(Notificacao.objects.values_list("tipo", flat=True),
+                              [Notificacao.Tipo.LEMBRETE_48H, Notificacao.Tipo.LEMBRETE_24H])
+        self.assertFalse(Notificacao.objects.filter(destinatario=self.outro).exists())
+
+    def test_conclusao_impede_novos_lembretes(self):
+        from atividades.models import ConclusaoAtividade
+        self.assertEqual(self.gerar(), 1)
+        ConclusaoAtividade.objects.create(aluno=self.aluno, atividade=self.atividade)
+        self.assertEqual(self.gerar(self.agora + timedelta(hours=20)), 0)
+        self.assertEqual(Notificacao.objects.count(), 1)
+
+    def test_prazos_fora_da_janela(self):
+        self.assertEqual(self.gerar(self.agora - timedelta(hours=13)), 0)
+        self.assertEqual(self.gerar(self.agora + timedelta(hours=36)), 0)
+        self.assertFalse(Notificacao.objects.exists())
+
+    def test_remocao_de_matricula_impede_lembrete(self):
+        self.disciplina.alunos.remove(self.aluno)
+        self.assertEqual(self.gerar(), 0)
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_push_apenas_para_lembrete_novo(self, mock_envio):
+        from .lembretes import gerar_lembretes
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(gerar_lembretes(agora=self.agora), 1)
+            self.assertEqual(gerar_lembretes(agora=self.agora), 0)
+        mock_envio.assert_called_once_with(self.aluno)
+
+    def test_comando_sem_push(self):
+        from django.core.management import call_command
+        from io import StringIO
+        saida = StringIO()
+        call_command("gerar_lembretes", "--sem-push", stdout=saida)
+        self.assertIn("Lembretes criados: 1", saida.getvalue())
+
+    def test_limites_exatos_das_janelas(self):
+        casos = [
+            (timedelta(hours=49), None),
+            (timedelta(hours=48), Notificacao.Tipo.LEMBRETE_48H),
+            (timedelta(hours=24, microseconds=1), Notificacao.Tipo.LEMBRETE_48H),
+            (timedelta(hours=24), Notificacao.Tipo.LEMBRETE_24H),
+            (timedelta(microseconds=1), Notificacao.Tipo.LEMBRETE_24H),
+            (timedelta(0), None),
+            (timedelta(microseconds=-1), None),
+        ]
+        for restante, esperado in casos:
+            with self.subTest(restante=restante):
+                Notificacao.objects.all().delete()
+                self.atividade.prazo = self.agora + restante
+                self.atividade.save(update_fields=["prazo"])
+                self.assertEqual(self.gerar(), int(esperado is not None))
+                if esperado is not None:
+                    aviso = Notificacao.objects.get()
+                    self.assertEqual(aviso.tipo, esperado)
+                    prioridade = (
+                        Notificacao.Prioridade.URGENTE
+                        if esperado == Notificacao.Tipo.LEMBRETE_24H
+                        else Notificacao.Prioridade.IMPORTANTE
+                    )
+                    self.assertEqual(aviso.prioridade, prioridade)
+
+    def test_ignora_inativos_e_perfis_nao_aluno(self):
+        self.disciplina.alunos.add(self.professor, self.outro)
+        self.outro.is_active = False
+        self.outro.save(update_fields=["is_active"])
+        self.assertEqual(self.gerar(), 1)
+        self.assertEqual(Notificacao.objects.get().destinatario, self.aluno)
+
+    def test_conclusao_bloqueia_apenas_lembretes_do_proprio_aluno(self):
+        from atividades.models import ConclusaoAtividade
+
+        self.disciplina.alunos.add(self.outro)
+        ConclusaoAtividade.objects.create(aluno=self.aluno, atividade=self.atividade)
+        self.assertEqual(self.gerar(), 1)
+        self.assertEqual(Notificacao.objects.get().destinatario, self.outro)
+
+    def test_lembretes_de_atividades_distintas_nao_se_confundem(self):
+        outra = Atividade.objects.create(
+            titulo="Outra tarefa", disciplina=self.disciplina,
+            prazo=self.agora + timedelta(hours=36),
+        )
+        self.assertEqual(self.gerar(), 2)
+        self.assertEqual(self.gerar(), 0)
+        self.assertCountEqual(
+            Notificacao.objects.values_list("atividade_id", flat=True),
+            [self.atividade.pk, outra.pk],
+        )
+
+    def test_visualizar_lembretes_gerados_nao_concede_xp(self):
+        self.gerar()
+        self.gerar(self.agora + timedelta(hours=12))
+        for aviso in Notificacao.objects.all():
+            marcar_como_visualizado(aviso.pk, self.aluno)
+        self.assertEqual(Notificacao.objects.filter(visualizada=True).count(), 2)
+        self.assertFalse(EventoXP.objects.exists())
+        self.assertFalse(Progresso.objects.filter(xp_total__gt=0).exists())
+
+    def test_revalida_prazo_antes_de_criar_avisos(self):
+        from .lembretes import gerar_lembretes
+
+        with patch("notificacoes.lembretes.timezone.now") as agora:
+            agora.side_effect = [self.agora, self.atividade.prazo]
+            self.assertEqual(gerar_lembretes(enviar_push=False), 0)
+        self.assertFalse(Notificacao.objects.exists())
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_comando_padrao_agenda_push_so_apos_commit_e_nao_repete(self, envio):
+        from django.core.management import call_command
+        from io import StringIO
+
+        saida = StringIO()
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            call_command("gerar_lembretes", stdout=saida)
+            envio.assert_not_called()
+        self.assertEqual(len(callbacks), 1)
+        envio.assert_called_once_with(self.aluno)
+        self.assertIn("Lembretes criados: 1", saida.getvalue())
+        envio.reset_mock()
+        with self.captureOnCommitCallbacks(execute=True) as repetidos:
+            call_command("gerar_lembretes", stdout=StringIO())
+        self.assertEqual(repetidos, [])
+        envio.assert_not_called()
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_sem_push_nao_agenda_callbacks_nem_reenvia_avisos_existentes(self, envio):
+        from django.core.management import call_command
+        from io import StringIO
+        from .lembretes import gerar_lembretes
+
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            call_command("gerar_lembretes", "--sem-push", stdout=StringIO())
+            self.assertEqual(gerar_lembretes(agora=self.agora), 0)
+        self.assertEqual(callbacks, [])
+        self.assertEqual(Notificacao.objects.count(), 1)
+        envio.assert_not_called()
+
+
+class LembretesTransacaoTests(TransactionTestCase):
+    def setUp(self):
+        self.professor = Usuario.objects.create_user(username="prof_transacao", tipo="PROFESSOR")
+        self.aluno = Usuario.objects.create_user(username="aluno_transacao", tipo="ALUNO")
+        self.disciplina = Disciplina.objects.create(nome="Transações", professor=self.professor)
+        self.disciplina.alunos.add(self.aluno)
+        self.agora = timezone.now()
+        self.atividade = Atividade.objects.create(
+            titulo="Projeto", disciplina=self.disciplina,
+            prazo=self.agora + timedelta(hours=36),
+        )
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_commit_real_dispara_push_somente_apos_confirmacao(self, envio):
+        from .lembretes import gerar_lembretes
+
+        with transaction.atomic():
+            self.assertEqual(gerar_lembretes(agora=self.agora), 1)
+            self.assertEqual(Notificacao.objects.count(), 1)
+            envio.assert_not_called()
+        envio.assert_called_once_with(self.aluno)
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_rollback_descarta_lembretes_e_push(self, envio):
+        from .lembretes import gerar_lembretes
+
+        with self.assertRaisesRegex(RuntimeError, "Rollback simulado"):
+            with transaction.atomic():
+                gerar_lembretes(agora=self.agora)
+                raise RuntimeError("Rollback simulado")
+        self.assertFalse(Notificacao.objects.exists())
+        envio.assert_not_called()
+
+    @patch("notificacoes.push_services.enviar_push_para_usuario")
+    def test_falha_push_preserva_avisos_e_demais_envios(self, envio):
+        from .lembretes import gerar_lembretes
+
+        outro = Usuario.objects.create_user(username="outro_transacao", tipo="ALUNO")
+        self.disciplina.alunos.add(outro)
+        envio.side_effect = [RuntimeError("Falha simulada"), {"enviadas": 1, "falhas": 0}]
+        with self.assertLogs("django.db.backends.base", level="ERROR"):
+            self.assertEqual(gerar_lembretes(agora=self.agora), 2)
+        self.assertEqual(Notificacao.objects.count(), 2)
+        self.assertEqual(envio.call_count, 2)
+        self.assertEqual(gerar_lembretes(agora=self.agora), 0)
+        self.assertEqual(envio.call_count, 2)
