@@ -9,3 +9,11 @@ staticfiles/
 # Web Push - VAPID
 private_key.pem
 public_key.pem
+
+# Demonstração portátil e configurações privadas locais
+db_demo.sqlite3*
+.demo_privado/
+.venv314/
+dependencias/
+Classroom-Boost-Apresentacao/
+Classroom-Boost-Apresentacao.zip
